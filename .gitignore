@@ -13,3 +13,6 @@ data/
 
 # Third-party repositories cloned under tools/ (nested git repos)
 /tools/*/
+
+# Benchmark runtime state (logs, pid files, Prometheus scratch data)
+/bench/.run/
