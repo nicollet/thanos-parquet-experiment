@@ -1,0 +1,8 @@
+# Generated synthetic metric data — never commit (multi-GB text + blobs)
+hist.om
+hist.om.zstd
+
+# Generated blocks / outputs
+data/
+*.om
+*.om.zstd
