@@ -1,0 +1,92 @@
+From f4cd10ea342b6be33548299cb8f7d74bd1cf0292 Mon Sep 17 00:00:00 2001
+From: Xavier Nicollet <xnicollet@gmail.com>
+Date: Sat, 5 Dec 2026 11:47:59 +0000
+Subject: [PATCH] Add --convert.allow-partial-days option to be able to get
+ half days.
+
+Otherwise the tool would skip the last day if it's not fully covered by
+TSDB blocks.
+---
+ cmd/convert.go       |  4 +++-
+ convert/plan.go      | 13 ++++++++++---
+ convert/plan_test.go |  2 +-
+ 3 files changed, 14 insertions(+), 5 deletions(-)
+
+diff --git a/cmd/convert.go b/cmd/convert.go
+index b1cb0b3..62617ce 100644
+--- a/cmd/convert.go
++++ b/cmd/convert.go
+@@ -56,6 +56,7 @@ type conversionOpts struct {
+ 
+ 	gracePeriod              time.Duration
+ 	maxDays                  int
++	allowPartialDays         bool
+ 	recompress               bool
+ 	sortLabels               []string
+ 	rowGroupSize             int
+@@ -91,6 +92,7 @@ func (opts *conversionOpts) registerFlags(cmd *kingpin.CmdClause) {
+ 	cmd.Flag("convert.recompress", "recompress chunks").Default("true").BoolVar(&opts.recompress)
+ 	cmd.Flag("convert.grace-period", "dont convert for dates younger than this").Default("48h").DurationVar(&opts.gracePeriod)
+ 	cmd.Flag("convert.max-plan-days", "soft limit for the number of days to plan conversions for").Default("2").IntVar(&opts.maxDays)
++	cmd.Flag("convert.allow-partial-days", "convert the most recent day even if it is only partially covered (useful for short experimental windows)").Default("false").BoolVar(&opts.allowPartialDays)
+ 
+ 	cmd.Flag("convert.rowgroup.size", "size of rowgroups").Default("1_000_000").IntVar(&opts.rowGroupSize)
+ 	cmd.Flag("convert.rowgroup.count", "rowgroups per shard").Default("6").IntVar(&opts.rowGroupCount)
+@@ -168,7 +170,7 @@ func registerConvertApp(app *kingpin.Application) (*kingpin.CmdClause, func(cont
+ 			return fmt.Errorf("unable to setup deleter: %s", err)
+ 		}
+ 
+-		planner := convert.NewPlanner(time.Now().Add(-opts.conversion.gracePeriod), opts.conversion.maxDays)
++		planner := convert.NewPlanner(time.Now().Add(-opts.conversion.gracePeriod), opts.conversion.maxDays, opts.conversion.allowPartialDays)
+ 		blkDir := filepath.Join(opts.conversion.tempDir, ".blocks")
+ 		bufferDir := filepath.Join(opts.conversion.tempDir, ".buffers")
+ 
+diff --git a/convert/plan.go b/convert/plan.go
+index d789fbf..8f9157a 100644
+--- a/convert/plan.go
++++ b/convert/plan.go
+@@ -49,10 +49,13 @@ type Planner struct {
+ 	// if it would be converting a TSDB block that spans over more days, to avoid re-downloading that block
+ 	// for the next plan.
+ 	maxDays int
++	// allowPartialDays disables the truncation of the most recent, partially
++	// covered day. This is useful for experiments on short windows of data.
++	allowPartialDays bool
+ }
+ 
+-func NewPlanner(notAfter time.Time, maxDays int) Planner {
+-	return Planner{notAfter: notAfter, maxDays: maxDays}
++func NewPlanner(notAfter time.Time, maxDays int, allowPartialDays bool) Planner {
++	return Planner{notAfter: notAfter, maxDays: maxDays, allowPartialDays: allowPartialDays}
+ }
+ 
+ func (p Planner) planStream(tsdb schema.TSDBBlocksStream, parquet schema.ParquetBlocksStream) Plan {
+@@ -104,7 +107,11 @@ func (p Planner) planStream(tsdb schema.TSDBBlocksStream, parquet schema.Parquet
+ 	// Remove the most recent day if it's not fully covered by TSDB blocks.
+ 	// We do this because we might get some delayed blocks for it.
+ 	// Any gaps in days older than the most recent one are ignored.
+-	steps = truncateLastPartialDay(steps)
++	// With allowPartialDays we keep the most recent (partial) day too, which is
++	// useful for short experimental windows.
++	if !p.allowPartialDays {
++		steps = truncateLastPartialDay(steps)
++	}
+ 
+ 	// Restrict our plan to have only up to maxDays number of steps.
+ 	// But allow more steps if they come from TSDB blocks that are only on the plan.
+diff --git a/convert/plan_test.go b/convert/plan_test.go
+index 128ebc8..1ddd9bf 100644
+--- a/convert/plan_test.go
++++ b/convert/plan_test.go
+@@ -623,7 +623,7 @@ func TestPlanner(t *testing.T) {
+ 		},
+ 	} {
+ 		t.Run(tc.name, func(tt *testing.T) {
+-			plan := NewPlanner(tc.notAfter, tc.maxDays).Plan(tc.tsdbStreams, tc.parquetStreams)
++			plan := NewPlanner(tc.notAfter, tc.maxDays, false).Plan(tc.tsdbStreams, tc.parquetStreams)
+ 
+ 			if diff := cmp.Diff(tc.expectedPlan, plan,
+ 				cmpopts.IgnoreUnexported(),
+-- 
+2.47.3
+

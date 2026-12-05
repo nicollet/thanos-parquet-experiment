@@ -1,22 +1,13 @@
 Here you'll find scripts to generate synthetic data.
-It's our stating point to test various prometheus / thanos configurations.
+It's our starting point to test various prometheus / thanos configurations.
 
-# 2. Generate 24h of synthetic OpenMetrics data (takes ~15-20 seconds)
-python3 -c '
-import time
-end = int(time.time()) - 10800
-start = end - (24 * 3600)
-with open("hist.om", "w") as f:
-    f.write("# TYPE api_requests_total counter\n")
-    for ts in range(start, end, 30):
-        for s in range(25000):
-            f.write(f"api_requests_total{{env=\"prod\",region=\"eu-west\",service=\"svc-{s%50}\",pod=\"pod-{s}\"}} {(ts-start)//30} {ts}\n")
-    f.write("# EOF\n")
-'
+# 1. Generate 12h of synthetic OpenMetrics data (ends one week ago)
+python3 gen.py
 
-# 3. Compile into TSDB blocks using Prometheus Docker image (no local install needed)
-docker run --rm -v "$PWD":/work -w /work --entrypoint promtool \
+# 2. Compress the raw text with zstd
+zstd -q hist.om -o hist.om.zstd
+
+# 3. Compile into TSDB blocks using the Prometheus image (podman, no local install needed).
+#    --user 0 makes promtool run as root so the resulting files are owned by your user.
+podman run --rm -v "$PWD":/work -w /work --entrypoint promtool \
   prom/prometheus:latest tsdb create-blocks-from openmetrics hist.om ./data
-
-# 4. Delete the large text file to free up ~15 GB immediately
-rm hist.om
