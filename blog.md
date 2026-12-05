@@ -54,7 +54,7 @@ The raw text file, `hist.om`, comes out to:
 
 | File | Size |
 |------|------|
-| `hist.om` (raw OpenMetrics text) | **6,909,853,240 bytes** (~6.9 GB / 6.4 GiB) |
+| `hist.om` (raw OpenMetrics text) | **6.9 GB** |
 
 That's ~6.9 GB of text for a single day of a single counter across 25k series.
 Extrapolate that and you can see why long-term retention in this form is a
@@ -67,8 +67,7 @@ with [zstd](https://facebook.github.io/zstd/):
 
 | File | Size |
 |------|------|
-| `hist.om` (raw OpenMetrics text) | 6,909,853,240 bytes (~6.9 GB) |
-| `hist.om.zstd` (zstd compressed) | **80,449,165 bytes** (~80 MB / 77 MiB) |
+| `hist.om.zstd` (zstd compressed) | **80 MB** |
 
 That's an **~86× reduction** (6.9 GB → 80 MB). zstd gets us a long way on its own,
 because the text lines share so much repeated structure — labels, timestamps, and
@@ -78,11 +77,48 @@ The catch is that a zstd blob is opaque: to query a single series you still have
 decompress and scan everything. That's exactly the problem Parquet's columnar,
 metadata-rich format is meant to solve.
 
+## Native Prometheus TSDB
+
+Of course, Prometheus already compresses this data itself. Loading the same
+OpenMetrics file into Prometheus with
+`promtool tsdb create-blocks-from openmetrics` gives us 13 TSDB blocks (mostly 2
+hours each) under `generate/data/`:
+
+| Directory | Size |
+|-----------|------|
+| `generate/data/` (13 TSDB blocks) | **150 MB** |
+
+Interestingly, the native TSDB is about **1.9× larger than the zstd blob**. That's
+the price of the index and the chunk layout that make the data queryable without
+decompressing everything. Even so, it is still **~46× smaller than the raw text**.
+
+## A first attempt: metadata only
+
+We first tried
+[`prometheus-tsdb-parquet`](https://github.com/moshe/prometheus-tsdb-parquet),
+but it only exports per-chunk metadata (labels, sample counts, min/max) and throws
+the sample values away. Its 13 files total 12 MB, which is not comparable to the
+TSDB, so we moved on to generating real Parquet data ourselves.
+
+## Comparison
+
+| Format | Size | Reduction vs raw |
+|--------|------|------------------|
+| Raw OpenMetrics (`hist.om`) | 6.9 GB | — |
+| zstd compressed (`hist.om.zstd`) | 80 MB | ~86× |
+| Native Prometheus TSDB (`data/`) | 150 MB | ~46× |
+
+So the baselines are clear: raw text is hopeless, zstd shows how compressible
+the data is, and the native TSDB shows what we get when we want compression *and*
+queryability. The real question is still open: can Parquet store the samples
+themselves, beat the TSDB on size, and keep fast, selective queries?
+
 ## What's next
 
-This post set up the data and the baseline. Next we'll look at converting the same
-generated data into Parquet, how its size compares to the zstd blob, and whether
-the query trade-offs are worth it for long-term storage.
+This post set up the data and the baselines. Next we'll write (or find) an
+exporter that puts the actual samples into Parquet, compare its size against
+these baselines, and see whether the query trade-offs are worth it for long-term
+storage.
 
 *The generator and data files live in [`generate/`](./generate/), and the
 OpenMetrics → TSDB block step is documented in [`generate/README`](./generate/README).*
