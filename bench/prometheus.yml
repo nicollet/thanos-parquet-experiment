@@ -1,0 +1,4 @@
+global:
+  external_labels:
+    prometheus: bench
+scrape_configs: []
