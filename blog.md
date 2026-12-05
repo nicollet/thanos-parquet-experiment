@@ -1,12 +1,12 @@
-# Trying Parquet Files for Long-Term Prometheus Storage
+# Parquet Files for Long-Term Prometheus Storage
 
-This is the start of a blog series about an experiment: taking Prometheus metrics,
-turning them into [Parquet](https://parquet.apache.org/) files, and seeing whether
-that's a viable approach for long-term, cost-effective storage.
+This is the start of a blog series about taking Prometheus metrics,
+turning them into [Parquet](https://parquet.apache.org/) files, and seeing if
+it's good for long-term, cost-effective storage.
 
-## Why we're doing this
+## Goals
 
-Prometheus is great at what it does, but its local [TSDB storage](https://prometheus.io/docs/prometheus/latest/storage/)
+Prometheus is great, but its local [TSDB storage](https://prometheus.io/docs/prometheus/latest/storage/)
 was designed for recent, actively-queried data, not for keeping years of metrics
 around. Long-term retention with Prometheus usually means one of:
 
@@ -20,14 +20,14 @@ sit in object storage, be compressed aggressively, and be queried when we actual
 need them. Parquet's columnar layout is a natural fit for time series, because
 labels repeat heavily and columnar compression can exploit that.
 
-There's already good work in this direction. Two talks we've been watching as
-inspiration:
+There's already good work in this direction:
 
 - [PromCon 2025 — Beyond TSDB: Unlocking Prometheus with Parquet for Modern Scale](https://www.youtube.com/watch?v=wDN2w2xN6bA)
 - [Accelerating Thanos at Scale: Faster and Cheaper Queries With Parquet — Giedrius Statkevičius](https://www.youtube.com/watch?v=PySEmqtrvL8)
 
-If you're new to the format itself, the [Parquet File Format documentation](https://parquet.apache.org/docs/file-format/)
-is a good starting point.
+Let's  reproduce their findings: we will take Giedrius' thanos repo, and observe the results.
+
+The [Parquet File Format documentation](https://parquet.apache.org/docs/file-format/) is a good starting point for reference.
 
 ## The generator
 

@@ -11,7 +11,8 @@ package main
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	json "encoding/json/v2"
 	"flag"
 	"fmt"
 	"io"
@@ -22,6 +23,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -42,9 +44,9 @@ type apiResponse struct {
 	Data   struct {
 		ResultType string `json:"resultType"`
 		Result     []struct {
-			Metric map[string]string   `json:"metric"`
-			Value  []json.RawMessage   `json:"value"`
-			Values [][]json.RawMessage `json:"values"`
+			Metric map[string]string  `json:"metric"`
+			Value  []jsontext.Value   `json:"value"`
+			Values [][]jsontext.Value `json:"values"`
 		} `json:"result"`
 	} `json:"data"`
 }
@@ -64,10 +66,11 @@ type measurement struct {
 
 func main() {
 	var (
-		promURL      = flag.String("prom", "http://127.0.0.1:9090", "Prometheus base URL")
 		queryTSDBURL = flag.String("querier-tsdb", "http://127.0.0.1:10912", "Thanos Querier (TSDB) base URL")
-		parquetURL   = flag.String("parquet", "http://127.0.0.1:9000", "thanos-parquet-gateway base URL")
+		queryConnURL = flag.String("querier-promql-connector", "http://127.0.0.1:10962", "Thanos Querier (PromQL connector) base URL")
 		queryPQURL   = flag.String("querier-parquet", "http://127.0.0.1:10922", "Thanos Querier (Parquet) base URL")
+
+		endpointFilter = flag.String("endpoints", "", "comma-separated endpoint names to run (default: all)")
 
 		runs       = flag.Int("runs", 10, "measured runs per endpoint/query")
 		warmup     = flag.Int("warmup", 2, "warmup runs per endpoint/query")
@@ -81,10 +84,27 @@ func main() {
 	flag.Parse()
 
 	endpoints := []endpoint{
-		{Name: "prometheus-direct", Base: *promURL},
 		{Name: "querier-tsdb", Base: *queryTSDBURL},
-		{Name: "parquet-direct", Base: *parquetURL},
+		{Name: "querier-promql-connector", Base: *queryConnURL},
 		{Name: "querier-parquet", Base: *queryPQURL},
+	}
+
+	if *endpointFilter != "" {
+		wanted := make(map[string]bool)
+		for _, name := range strings.Split(*endpointFilter, ",") {
+			wanted[strings.TrimSpace(name)] = true
+		}
+		filtered := endpoints[:0]
+		for _, ep := range endpoints {
+			if wanted[ep.Name] {
+				filtered = append(filtered, ep)
+			}
+		}
+		if len(filtered) == 0 {
+			fmt.Fprintf(os.Stderr, "no matching endpoints in -endpoints=%q\n", *endpointFilter)
+			os.Exit(2)
+		}
+		endpoints = filtered
 	}
 
 	queries := []query{
@@ -171,7 +191,7 @@ func main() {
 				os.Exit(1)
 			}
 		}
-		data, err := json.MarshalIndent(results, "", "  ")
+		data, err := json.Marshal(results, jsontext.WithIndent("  "))
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "unable to marshal results: %v\n", err)
 			os.Exit(1)

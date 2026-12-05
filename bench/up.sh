@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 #
-# Start/stop the two benchmark stacks:
+# Start/stop the three benchmark stacks:
 #
-#   ./bench/up.sh prom      Prometheus + Thanos sidecar + Thanos Querier (TSDB)
-#   ./bench/up.sh parquet   thanos-parquet-gateway + Thanos Querier (Parquet, distributed)
-#   ./bench/up.sh all       both stacks at once (distinct ports)
-#   ./bench/up.sh down      stop everything
+#   ./bench/up.sh prom       Prometheus + Thanos sidecar + Thanos Querier (TSDB)
+#   ./bench/up.sh connector  thanos-promql-connector + Thanos Querier (PromQL connector)
+#   ./bench/up.sh parquet    thanos-parquet-gateway + Thanos Querier (Parquet, distributed)
+#   ./bench/up.sh all        all three at once (distinct ports, shared Prometheus)
+#   ./bench/up.sh down       stop everything
 #
 # All containers use host networking so the ports are directly reachable on
 # 127.0.0.1. The Prometheus data directory is a scratch copy of generate/data;
@@ -19,10 +20,13 @@ RUN="$BENCH/.run"
 PROM_NAME=bench-prometheus
 SIDECAR_NAME=bench-thanos-sidecar
 QTSDB_NAME=bench-thanos-query-tsdb
+QCONN_NAME=bench-thanos-query-connector
 QPQ_NAME=bench-thanos-query-parquet
 
 THANOS_IMAGE="${THANOS_IMAGE:-quay.io/thanos/thanos:v0.39.0}"
 PROM_IMAGE="${PROM_IMAGE:-prom/prometheus:latest}"
+CONNECTOR_BIN="$ROOT/tools/thanos-promql-connector/thanos-promql-connector"
+CONNECTOR_PATCH="$BENCH/patches/thanos-promql-connector-no-auth.patch"
 
 mkdir -p "$RUN" "$BENCH/data"
 
@@ -57,6 +61,14 @@ stop_prom() {
     podman rm -f "$PROM_NAME" "$SIDECAR_NAME" "$QTSDB_NAME" >/dev/null 2>&1 || true
 }
 
+stop_connector() {
+    if [[ -f "$RUN/promql-connector.pid" ]]; then
+        kill "$(cat "$RUN/promql-connector.pid")" >/dev/null 2>&1 || true
+        rm -f "$RUN/promql-connector.pid"
+    fi
+    podman rm -f "$QCONN_NAME" >/dev/null 2>&1 || true
+}
+
 stop_parquet() {
     if [[ -f "$RUN/parquet-gateway.pid" ]]; then
         kill "$(cat "$RUN/parquet-gateway.pid")" >/dev/null 2>&1 || true
@@ -67,11 +79,14 @@ stop_parquet() {
 
 stop_all() {
     stop_prom
+    stop_connector
     stop_parquet
 }
 
-up_prom() {
-    stop_prom
+ensure_prometheus() {
+    if curl -fsS -o /dev/null "http://127.0.0.1:9090/-/ready" 2>/dev/null; then
+        return 0
+    fi
 
     if [[ ! -d "$ROOT/generate/data" ]]; then
         echo "missing $ROOT/generate/data; generate the TSDB blocks first" >&2
@@ -82,6 +97,7 @@ up_prom() {
     rm -rf "$BENCH/data/prom"
     cp -a "$ROOT/generate/data" "$BENCH/data/prom"
 
+    podman rm -f "$PROM_NAME" >/dev/null 2>&1 || true
     log "starting Prometheus on :9090"
     podman run -d --rm --network=host --name "$PROM_NAME" --user 0 \
         -v "$BENCH/data/prom:/prometheus" \
@@ -92,6 +108,11 @@ up_prom() {
         --storage.tsdb.retention.time=10y \
         --web.listen-address=0.0.0.0:9090 >/dev/null
     wait_http "http://127.0.0.1:9090/-/ready" "Prometheus" 180
+}
+
+up_prom() {
+    podman rm -f "$SIDECAR_NAME" "$QTSDB_NAME" >/dev/null 2>&1 || true
+    ensure_prometheus
 
     log "starting Thanos sidecar on :10901 (gRPC), :10902 (HTTP)"
     podman run -d --rm --network=host --name "$SIDECAR_NAME" \
@@ -112,6 +133,47 @@ up_prom() {
     log "Prometheus UI:          http://127.0.0.1:9090/graph"
     log "Thanos TSDB UI:         http://127.0.0.1:10912/graph"
     log "Thanos TSDB stores:     http://127.0.0.1:10912/stores"
+}
+
+up_connector() {
+    stop_connector
+    ensure_prometheus
+
+    if [[ ! -x "$CONNECTOR_BIN" ]]; then
+        if [[ -d "$ROOT/tools/thanos-promql-connector/.git" ]] && \
+            git -C "$ROOT/tools/thanos-promql-connector" apply --check "$CONNECTOR_PATCH" 2>/dev/null; then
+            log "applying thanos-promql-connector no-auth patch"
+            git -C "$ROOT/tools/thanos-promql-connector" apply "$CONNECTOR_PATCH"
+        fi
+        log "building thanos-promql-connector"
+        (cd "$ROOT/tools/thanos-promql-connector" && \
+            go build -mod=mod -o thanos-promql-connector .)
+    fi
+
+    cat > "$RUN/promql-connector.yaml" <<EOF
+query_target_url: "http://127.0.0.1:9090"
+EOF
+
+    log "starting thanos-promql-connector on :8081 (gRPC), :9081 (HTTP)"
+    nohup "$CONNECTOR_BIN" \
+        --query.config-file="$RUN/promql-connector.yaml" \
+        --connector-address=127.0.0.1:8081 \
+        --metrics-address=127.0.0.1:9081 \
+        > "$RUN/promql-connector.log" 2>&1 &
+    echo $! > "$RUN/promql-connector.pid"
+    wait_http "http://127.0.0.1:9081/-/ready" "thanos-promql-connector" 60
+
+    log "starting Thanos Querier (PromQL connector, distributed) on :10962 (HTTP), :10961 (gRPC)"
+    podman run -d --rm --network=host --name "$QCONN_NAME" \
+        "$THANOS_IMAGE" query \
+        --http-address=0.0.0.0:10962 \
+        --grpc-address=0.0.0.0:10961 \
+        --endpoint=127.0.0.1:8081 \
+        --query.mode=distributed >/dev/null
+    wait_http "http://127.0.0.1:10962/-/ready" "Thanos Querier (PromQL connector, distributed)" 120
+
+    log "PromQL connector UI:    http://127.0.0.1:10962/graph"
+    log "PromQL connector stores:http://127.0.0.1:10962/stores"
 }
 
 up_parquet() {
@@ -165,13 +227,14 @@ EOF
 }
 
 case "${1:-}" in
-    prom)    up_prom ;;
-    parquet) up_parquet ;;
-    all)     up_prom; up_parquet ;;
-    down)    stop_all ;;
-    restart) stop_all; up_prom; up_parquet ;;
+    prom)      up_prom ;;
+    connector) up_connector ;;
+    parquet)   up_parquet ;;
+    all)       up_prom; up_connector; up_parquet ;;
+    down)      stop_all ;;
+    restart)   stop_all; up_prom; up_connector; up_parquet ;;
     *)
-        echo "usage: $0 {prom|parquet|all|down|restart}" >&2
+        echo "usage: $0 {prom|connector|parquet|all|down|restart}" >&2
         exit 2
         ;;
 esac

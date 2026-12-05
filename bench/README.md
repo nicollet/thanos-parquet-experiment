@@ -1,13 +1,12 @@
 # Parquet vs TSDB benchmark
 
-This directory compares four query paths over the same 12 hours of synthetic
+This directory compares three query paths over the same 12 hours of synthetic
 `api_requests_total` data:
 
 | Name in results | Path |
 |---|---|
-| `prometheus-direct` | Prometheus HTTP API → TSDB blocks |
 | `querier-tsdb` | Thanos Querier → Thanos sidecar → Prometheus |
-| `parquet-direct` | thanos-parquet-gateway HTTP API → Parquet files |
+| `querier-promql-connector` | Thanos Querier (distributed) → thanos-promql-connector → Prometheus HTTP API |
 | `querier-parquet` | Thanos Querier (distributed) → thanos-parquet-gateway gRPC |
 
 Everything runs on `127.0.0.1` using podman host networking. The Parquet path
@@ -16,11 +15,13 @@ uses the local filesystem for now; MinIO/S3 is a later step.
 ## Prerequisites
 
 - `podman`
-- `go` (for `bench.go` and building the Parquet gateway)
+- `go` 1.27+ (the benchmark uses `encoding/json/v2`)
 - `curl` (used by `up.sh` readiness checks)
 - the Prometheus image (pulled automatically): `prom/prometheus:latest`
 - the Thanos image (pulled automatically): `quay.io/thanos/thanos:v0.39.0`
 - `generate/data/` and `parquet/` already generated (see the top-level README)
+- `tools/thanos-parquet-gateway` and `tools/thanos-promql-connector` cloned under `tools/`
+  (`up.sh` builds them on first use; it also applies the no-auth connector patch)
 
 ## Start / stop
 
@@ -28,17 +29,20 @@ uses the local filesystem for now; MinIO/S3 is a later step.
 # Prometheus + sidecar + Thanos Querier (TSDB)
 ./bench/up.sh prom
 
+# thanos-promql-connector + Thanos Querier (PromQL connector, distributed)
+./bench/up.sh connector
+
 # thanos-parquet-gateway + Thanos Querier (Parquet, distributed)
 ./bench/up.sh parquet
 
-# Both stacks at once (they use different ports)
+# All three stacks at once (they use different ports)
 ./bench/up.sh all
 
 # Stop everything
 ./bench/up.sh down
 ```
 
-`up.sh prom` always refreshes `bench/data/prom` from `generate/data`, because
+Starting the Prometheus stack refreshes `bench/data/prom` from `generate/data`, because
 Prometheus compacts and deletes blocks in its data directory. Never point
 Prometheus at `generate/data` itself.
 
@@ -60,6 +64,28 @@ sum by (service) (rate(api_requests_total[5m]))
 
 - Graph: <http://127.0.0.1:10912/graph>
 - Stores: <http://127.0.0.1:10912/stores>
+- Try the same query:
+
+```promql
+sum by (service) (rate(api_requests_total[5m]))
+```
+
+### Thanos Querier → thanos-promql-connector (distributed)
+
+This path bridges Thanos QueryAPI to Prometheus's HTTP query API:
+
+```text
+Thanos Querier --query.mode=distributed
+  → thanos-promql-connector :8081
+  → http://127.0.0.1:9090/api/v1/query[_range]
+```
+
+The connector implements QueryAPI and forwards each subquery to Prometheus over
+HTTP, so Prometheus evaluates the PromQL instead of streaming every series
+through StoreAPI.
+
+- Graph: <http://127.0.0.1:10962/graph>
+- Stores: <http://127.0.0.1:10962/stores>
 - Try the same query:
 
 ```promql
@@ -92,7 +118,7 @@ sum(rate(api_requests_total[5m]))
 
 ## Run the benchmark
 
-With one or both stacks up:
+With one or more stacks up:
 
 ```bash
 ./bench/run.sh
@@ -105,6 +131,7 @@ Useful flags:
 ```bash
 ./bench/run.sh -runs 20 -warmup 3
 ./bench/run.sh -json /tmp/parquet-bench.json
+./bench/run.sh -endpoints querier-promql-connector
 ./bench/run.sh -help
 ```
 
@@ -140,6 +167,13 @@ The range window is `1795780800 → 1795824000` with `step=30`.
 - The Parquet Querier uses `--query.mode=distributed`. In local mode the
   Querier pulls all matching series and evaluates the query itself, which loses
   the gateway's Parquet pushdown advantage.
+- The PromQL connector path also uses `--query.mode=distributed`, so the
+  connector receives subqueries and forwards them to Prometheus's HTTP API.
+- The connector currently does not implement StoreAPI `Series`; it is useful as
+  a QueryAPI pushdown target, not as a general StoreAPI backend.
+- `up.sh` applies `bench/patches/thanos-promql-connector-no-auth.patch` when
+  building the connector, so a plain Prometheus URL does not require Google ADC
+  credentials.
 - The Parquet gateway's block metadata covers the whole UTC day, while the TSDB
   only has samples from 12:00. Always query from 12:00 to avoid empty ranges.
 
@@ -150,6 +184,8 @@ The range window is `1795780800 → 1795824000` with `step=30`.
 | Prometheus | 9090 | — |
 | Thanos sidecar | 10902 | 10901 |
 | Querier → TSDB | 10912 | 10911 |
+| PromQL connector | 9081 (health/metrics) | 8081 |
+| Querier → PromQL connector (distributed) | 10962 | 10961 |
 | Parquet gateway | 9000 | 9001 |
 | Querier → Parquet (distributed) | 10922 | 10921 |
 | Parquet gateway internal | 6060 | — |

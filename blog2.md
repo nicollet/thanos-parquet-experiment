@@ -4,27 +4,25 @@ In the first post we compared storage size gains moving from
 Prometheus TSDB to Parquet files. The next question is whether the Parquet layout is
 actually useful for queries.
 
-So we built a small local benchmark with four query paths over the same data:
+So we built a small local benchmark with three query paths over the same data:
 
 ```text
-Prometheus :9090 ──┬── sidecar :10901 ── Thanos Querier (local) :10912
-                   │
-                   └── (direct HTTP API :9090)
-
-parquet/ ── thanos-parquet-gateway :9001 ── Thanos Querier (distributed) :10922
-                   │
-                   └── (direct HTTP API :9000)
+Prometheus :9090 ── sidecar :10901 ────────────── Thanos Querier :10912
+Prometheus :9090 ── thanos-promql-connector :8081 Thanos Querier :10962
+parquet/   ── thanos-parquet-gateway :9001 ─────── Thanos Querier :10922
 ```
 
 | Name in results | Path |
 |---|---|
-| `prometheus-direct` | Prometheus HTTP API → TSDB blocks |
 | `querier-tsdb` | Thanos Querier → Thanos sidecar → Prometheus |
-| `parquet-direct` | thanos-parquet-gateway HTTP API → Parquet files |
+| `querier-promql-connector` | Thanos Querier (distributed) → thanos-promql-connector → Prometheus HTTP API |
 | `querier-parquet` | Thanos Querier (distributed) → thanos-parquet-gateway gRPC |
 
-The Parquet Querier runs with `--query.mode=distributed`, which lets it push
-subqueries into the gateway instead of pulling every series into the Querier.
+The connector and Parquet Queriers both run with `--query.mode=distributed`, so
+they push subqueries into a leaf QueryAPI implementation instead of pulling
+every series into the Querier. The connector forwards those subqueries to
+Prometheus over HTTP; the Parquet gateway evaluates them against Parquet files.
+
 Everything runs locally with podman host networking. The Parquet files are read
 from the local filesystem for now; MinIO/S3 is a later step.
 
@@ -38,13 +36,13 @@ from the local filesystem for now; MinIO/S3 is a later step.
 - Thanos `v0.39.0`.
 - `thanos-parquet-gateway` at commit `7f86e0e`, with the local
   `--convert.allow-partial-days` patch so the 12-hour window is not dropped.
-- Prometheus data is a scratch copy of `generate/data`; Prometheus compacts and
-  deletes blocks in its data directory, so the source is never used directly.
-- All Thanos paths use the external label `prometheus=bench`.
+- `thanos-promql-connector` at commit `ff7bd8b`, with a small local patch so a
+  plain HTTP backend does not require Google ADC credentials.
+- Prometheus data is a scratch copy of `generate/data`.
 
 ## Queries and method
 
-The benchmark ran 2 warm-up requests and 10 measured requests per endpoint and
+The benchmark ran 2 warm-up requests and 10 measured requests per path and
 query, sequentially, against a warm OS cache. We report p50 and p95 latency.
 
 | Query | Type | Expression |
@@ -61,92 +59,103 @@ query, sequentially, against a warm OS cache. We report p50 and p95 latency.
 
 ### Instant queries
 
-| Endpoint | Query | p50 | p95 | Response |
-|---|---|---:|---:|---:|
-| `prometheus-direct` | `count` | **169 ms** | 173 ms | 105 B |
-| `querier-tsdb` | `count` | 398 ms | 414 ms | 119 B |
-| `parquet-direct` | `count` | 228 ms | 265 ms | 106 B |
-| `querier-parquet` | `count` | 224 ms | 236 ms | 119 B |
-| `prometheus-direct` | `one-series` | **0.35 ms** | 0.50 ms | 208 B |
-| `querier-tsdb` | `one-series` | 0.89 ms | 1.25 ms | 243 B |
-| `parquet-direct` | `one-series` | 5.00 ms | 6.08 ms | 230 B |
-| `querier-parquet` | `one-series` | 5.47 ms | 6.32 ms | 243 B |
+| Query | TSDB p50 | p95 | Connector p50 | p95 | Parquet p50 | p95 |
+|---|---:|---:|---:|---:|---:|---:|
+| `count` | 398 ms | 414 ms | **187 ms** | 243 ms | 224 ms | 236 ms |
+| `one-series` | **0.89 ms** | 1.25 ms | 1.26 ms | 1.53 ms | 5.47 ms | 6.32 ms |
 
 ### Range queries
 
-| Endpoint | Query | p50 | p95 | Response |
-|---|---|---:|---:|---:|
-| `prometheus-direct` | `one-series-range` | **1.40 ms** | 3.44 ms | 35,452 B |
-| `querier-tsdb` | `one-series-range` | 2.56 ms | 3.77 ms | 35,487 B |
-| `parquet-direct` | `one-series-range` | 8.26 ms | 10.06 ms | 35,474 B |
-| `querier-parquet` | `one-series-range` | 9.64 ms | 10.85 ms | 35,487 B |
-| `prometheus-direct` | `sum-rate` | 11.656 s | 12.007 s | 47,901 B |
-| `querier-tsdb` | `sum-rate` | 10.565 s | 10.722 s | 47,921 B |
-| `parquet-direct` | `sum-rate` | **3.849 s** | 4.837 s | 47,902 B |
-| `querier-parquet` | `sum-rate` | 4.561 s | 4.859 s | 47,915 B |
-| `prometheus-direct` | `by-service` | 11.613 s | 11.814 s | 2.37 MB |
-| `querier-tsdb` | `by-service` | 11.239 s | 11.356 s | 2.37 MB |
-| `parquet-direct` | `by-service` | **4.324 s** | 4.792 s | 2.37 MB |
-| `querier-parquet` | `by-service` | 4.852 s | 5.188 s | 2.37 MB |
+| Query | TSDB p50 | p95 | Connector p50 | p95 | Parquet p50 | p95 |
+|---|---:|---:|---:|---:|---:|---:|
+| `one-series-range` | **2.56 ms** | 3.77 ms | 6.23 ms | 7.10 ms | 9.64 ms | 10.85 ms |
+| `sum-rate` | 10.565 s | 10.722 s | 11.673 s | 12.415 s | **4.561 s** | 4.859 s |
+| `by-service` | 11.239 s | 11.356 s | 11.267 s | 11.589 s | **4.852 s** | 5.188 s |
 
 ## Correctness
 
 Same queries, same data, same result?
 
 - `one-series` and `one-series-range`: identical sample values at every
-  timestamp across all four paths.
-- `sum-rate`: `parquet-direct` and the distributed `querier-parquet` match
-  Prometheus exactly (max absolute difference `0`). `querier-tsdb` differs by at
-  most `0.55` (relative `1.6e-5`) because the Querier evaluates the query over
-  Prometheus with its own engine.
-- `by-service`: `parquet-direct` and the distributed `querier-parquet` match
-  Prometheus to within float noise (`2e-12`); `querier-tsdb` differs by at most
-  `0.53` (relative `7.6e-4`).
-- `count` at the benchmark timestamp returned `25,017` on both storage paths.
+  timestamp on all three paths. The connector result lacks the
+  `prometheus=bench` external label because it forwards Prometheus’s HTTP
+  response directly.
+- `sum-rate`: the connector and Parquet paths match each other exactly. The TSDB
+  path differs from them by at most `0.55` (relative `1.6e-5`).
+- `by-service`: the connector and Parquet paths match each other; the TSDB path
+  differs by at most `0.53` (relative `7.6e-4`).
+- `count` at the benchmark timestamp returned `25,017` on all three paths.
+
+The small TSDB differences come from the query engine boundary: the TSDB path
+evaluates over Prometheus in the Querier, while the connector and Parquet paths
+push the query into an engine that matches Prometheus’s own results.
 
 ## What the numbers say
 
 ### 1. Selective queries still favour the TSDB
 
-For a single series, Prometheus is very fast: `0.35 ms` instant and `1.40 ms`
-for the full 12-hour range. Parquet direct is `5.00 ms` and `8.26 ms` — about
-6–15× slower in relative terms, but still only a few milliseconds. For an
-interactive query this is unlikely to matter; for a high-QPS point-query API it
-might.
+For a single series, the TSDB path is fastest:
 
-### 2. Full-range aggregations favour Parquet
+| Query | TSDB | Connector | Parquet |
+|---|---:|---:|---:|
+| `one-series` | **0.89 ms** | 1.26 ms | 5.47 ms |
+| `one-series-range` | **2.56 ms** | 6.23 ms | 9.64 ms |
 
-This is the interesting result. Scanning 12 hours and 25k series:
+The connector sits between the two: it avoids StoreAPI series streaming, but
+still pays HTTP/JSON/gRPC translation overhead. Parquet is slowest because a
+point lookup still has to read and decompress Parquet pages that contain chunks
+for many series.
 
-- Prometheus: `11.656 s`
-- Querier → TSDB: `10.565 s`
-- Parquet direct: **`3.849 s`**
-- Querier → Parquet (distributed): **`4.561 s`**
+The absolute numbers are small, so for interactive queries this may not matter.
+For a high-QPS point-query API it might.
 
-Parquet direct is about **3.0× faster than Prometheus** and about **2.7× faster
-than the TSDB Querier** for `sum(rate(...))`. The distributed Parquet Querier is
-about **2.6× faster than Prometheus** and **2.3× faster than the TSDB Querier**.
+### 2. `count` is where the connector shines
 
-The `by-service` query shows the same pattern: `4.324 s` direct and `4.852 s`
-distributed, versus `11.613 s` / `11.239 s` for the TSDB paths.
+`count(api_requests_total)` is the exception:
 
-This is the columnar layout doing its job: the direct gateway can scan and
-project only the columns it needs, and it does not have to walk a traditional
-TSDB index/chunk structure for every series.
+| Path | p50 |
+|---|---:|
+| Connector | **187 ms** |
+| Parquet | 224 ms |
+| TSDB | 398 ms |
 
-### 3. Distributed mode is what preserves the Parquet win
+The connector pushes `count` into Prometheus, which does the counting
+internally. The TSDB Querier path has to enumerate the matching series through
+StoreAPI, which is much more expensive than returning a single number.
 
-The Parquet Querier must run with `--query.mode=distributed`. In local mode the
-Querier treats the gateway as a plain StoreAPI backend: it pulls all matching
-series and chunks over gRPC and evaluates PromQL itself. That loses the
-gateway's Parquet pushdown and puts heavy queries back in the ~10.5 s range.
+### 3. Full-range aggregations favour Parquet
 
-In distributed mode the Querier sends subqueries to leaf QueryAPI endpoints. The
-gateway implements QueryAPI and evaluates those subqueries with its own
-Parquet-aware engine, so the expensive scan stays in the gateway. The root
-Querier only coordinates and merges results.
+Scanning 12 hours and 25k series:
 
-### 4. Local filesystem is not object storage
+| Query | TSDB | Connector | Parquet |
+|---|---:|---:|---:|
+| `sum-rate` | 10.565 s | 11.673 s | **4.561 s** |
+| `by-service` | 11.239 s | 11.267 s | **4.852 s** |
+
+The distributed Parquet Querier is about **2.3× faster** than both the TSDB and
+connector paths. The connector is essentially at Prometheus-engine speed: it
+moves the work into Prometheus, but Prometheus still has to scan the TSDB. It
+does not get Parquet’s columnar scan advantage.
+
+### 4. Distributed mode is what enables pushdown
+
+Both the connector and Parquet Queriers use `--query.mode=distributed`. The
+connector is QueryAPI-first: its StoreAPI `Series` method is unimplemented, so a
+local-mode Querier cannot use it as a StoreAPI source. The Parquet gateway does
+implement StoreAPI, but in local mode the Querier pulls all matching series and
+chunks and evaluates the query itself, losing the pushdown benefit and putting
+heavy queries back in the ~10.5 s range.
+
+In distributed mode the Querier sends subqueries to a leaf QueryAPI endpoint:
+
+- the connector forwards them to Prometheus over HTTP;
+- the Parquet gateway evaluates them against Parquet files.
+
+The connector therefore helps most when the expensive part is fetching and
+assembling series rather than evaluating PromQL — `count` is a good example.
+For heavy `rate` aggregations, Prometheus’s own engine is still the bottleneck.
+
+### 5. Local filesystem is not object storage
 
 The Parquet path is reading local files. Real object storage will add latency,
 especially for the scattered reads behind selective queries. The heavy
@@ -156,7 +165,7 @@ MinIO/S3.
 
 ## Try it in the browser
 
-Start both stacks:
+Start all three stacks:
 
 ```bash
 ./bench/up.sh all
@@ -164,8 +173,8 @@ Start both stacks:
 
 Then open:
 
-- Prometheus: <http://127.0.0.1:9090/graph>
 - Thanos Querier → TSDB: <http://127.0.0.1:10912/graph>
+- Thanos Querier → PromQL connector: <http://127.0.0.1:10962/graph>
 - Thanos Querier → Parquet (distributed): <http://127.0.0.1:10922/graph>
 
 Set a custom time range of **2026-11-27 12:00 → 2026-11-28 00:00 UTC**, then run:
@@ -185,6 +194,7 @@ sum(rate(api_requests_total[5m]))
 The stores pages are also useful:
 
 - <http://127.0.0.1:10912/stores>
+- <http://127.0.0.1:10962/stores>
 - <http://127.0.0.1:10922/stores>
 
 ## Reproduce
@@ -193,6 +203,13 @@ The stores pages are also useful:
 ./bench/up.sh all
 ./bench/run.sh -runs 10 -warmup 2
 ./bench/up.sh down
+```
+
+To rerun only one path:
+
+```bash
+./bench/up.sh connector
+./bench/run.sh -endpoints querier-promql-connector -runs 10 -warmup 2
 ```
 
 See [`bench/README.md`](./bench/README.md) for the full setup, ports, and flags.
@@ -207,7 +224,7 @@ This was a warm-cache, local-filesystem benchmark. The obvious follow-ups are:
 - add more selective and label-heavy queries,
 - and test with a larger, noisier dataset.
 
-The headline so far: **Parquet direct and the distributed Thanos Querier are a
-real win for full-range scans, while the TSDB still wins selective queries.** If
-the deployment model is “query through Thanos Querier”, the Parquet path needs
-`--query.mode=distributed` to keep its advantage.
+The headline so far: **Parquet is the clear win for full-range scans, TSDB still
+wins selective queries, and the PromQL connector is a useful pushdown bridge for
+operations that benefit from doing work inside Prometheus** — but it does not
+make Prometheus’s engine as fast as the Parquet scan path.

@@ -1,0 +1,29 @@
+diff --git a/main.go b/main.go
+index 957b9f6..d9d5c25 100644
+--- a/main.go
++++ b/main.go
+@@ -214,13 +214,17 @@ func (info *infoServer) Info(ctx context.Context, in *infopb.InfoRequest) (*info
+ 
+ // createQueryBackendClient creates a connection with the backend that the queries will be forwarded to.
+ func createQueryBackendClient(queryConfig queryBackendConfig) (v1.API, error) {
+-	opts := []option.ClientOption{
+-		option.WithScopes(queryConfig.Auth.Scopes...),
+-		option.WithCredentialsFile(queryConfig.Auth.CredentialsFile),
+-	}
+-	transport, err := apihttp.NewTransport(context.Background(), http.DefaultTransport, opts...)
+-	if err != nil {
+-		return nil, fmt.Errorf("error creating proxy HTTP transport: %s", err)
++	transport := http.DefaultTransport
++	if queryConfig.Auth.CredentialsFile != "" || len(queryConfig.Auth.Scopes) > 0 {
++		opts := []option.ClientOption{
++			option.WithScopes(queryConfig.Auth.Scopes...),
++			option.WithCredentialsFile(queryConfig.Auth.CredentialsFile),
++		}
++		googleTransport, err := apihttp.NewTransport(context.Background(), http.DefaultTransport, opts...)
++		if err != nil {
++			return nil, fmt.Errorf("error creating proxy HTTP transport: %s", err)
++		}
++		transport = googleTransport
+ 	}
+ 	client, err := api.NewClient(api.Config{
+ 		Address:      queryConfig.QueryTargetURL,
