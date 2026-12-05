@@ -148,6 +148,21 @@ essentially free.
   object storage without touching the whole day. That trade-off is what we need to
   measure next.
 
+## Conclusion
+
+On more natural traffic, Parquet is about 7% smaller than the native TSDB, not 235×. That is easy
+to dismiss — until you remember Knuth's point, about speedup, in the
+"premature optimization is the root of all evil" paper: *"In
+established engineering disciplines a 12% improvement, easily obtained, is never
+considered marginal; and I believe the same viewpoint should prevail in software
+engineering."* We are in the same ballpark: a ~7% saving on
+years of metrics is quite relevant. The more interesting question is whether Parquet's
+columnar layout can also buy us cheaper queries.
+
+Knuth, D. E. "Structured Programming with go to Statements." *ACM Computing
+Surveys* 6(4), 1974, p. 268.
+[doi:10.1145/356635.356640](https://doi.org/10.1145/356635.356640)
+
 ## What's next
 
 Now that we have a more realistic dataset, the next step is to look at query
