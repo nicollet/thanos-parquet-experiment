@@ -6,3 +6,10 @@ hist.om.zstd
 data/
 *.om
 *.om.zstd
+
+# Parquet output (chunks + labels are data, not source)
+/parquet/
+*.parquet
+
+# Third-party repositories cloned under tools/ (nested git repos)
+/tools/*/
