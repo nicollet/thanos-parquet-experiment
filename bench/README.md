@@ -162,8 +162,12 @@ The range window is `1795780800 → 1795824000` with `step=30`.
   to your host user, which keeps the scratch TSDB directory writable.
 - Runs are sequential and warmed up. They measure warm-cache behaviour.
 - Prometheus compacts the scratch TSDB copy on startup; this is expected.
-- Thanos Querier is configured with the same external label
-  (`prometheus=bench`) as Prometheus so result labels are comparable.
+- Result labels: Prometheus sets `global.external_labels: prometheus=bench`, and
+  the sidecar advertises those labels to the Querier, so the TSDB path returns
+  `prometheus="bench"` on results. The Parquet gateway sets the same label
+  explicitly with `--query.external-label=prometheus=bench`. The connector path
+  forwards Prometheus's HTTP response verbatim, so its results carry no
+  `prometheus="bench"` label.
 - The Parquet Querier uses `--query.mode=distributed`. In local mode the
   Querier pulls all matching series and evaluates the query itself, which loses
   the gateway's Parquet pushdown advantage.
