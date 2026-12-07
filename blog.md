@@ -1,105 +1,95 @@
 # Parquet Files for Long-Term Prometheus Storage
 
-This is the start of a blog series about taking Prometheus metrics,
-turning them into [Parquet](https://parquet.apache.org/) files, and seeing if
-it's good for long-term, cost-effective storage.
+This post starts a series about turning Prometheus metrics into
+[Parquet](https://parquet.apache.org/) files and testing them
+for long-term storage.
 
 ## Goals
 
 Prometheus is great, but its local [TSDB storage](https://prometheus.io/docs/prometheus/latest/storage/)
-was designed for recent, actively-queried data, not for keeping years of metrics
-around. Long-term retention with Prometheus usually means one of:
+targets recent, actively-queried data, not years of metrics. Long-term retention
+with Prometheus usually means one of:
 
-- Keeping enormous TSDB blocks on disk, which get expensive fast.
-- Shipping data to a remote store (Thanos, Cortex, Mimir, etc.), which adds
-  operational complexity and its own storage costs.
-- Deleting old data, which defeats the purpose of having history.
+- Keeping many TSDB blocks on disk, which gets expensive fast.
+- Even when shipping them to a remote store with Thanos,
+  operational complexity remains and storage costs remain high,
+  even after compaction.
 
-We want something cheaper and simpler: write metrics out as Parquet files that can
-sit in object storage, be compressed aggressively, and be queried when we actually
-need them. Parquet's columnar layout is a natural fit for time series, because
-labels repeat heavily and columnar compression can exploit that.
+Thanos can convert time series into well compressed Parquet files, when moving them to long term storage. Parquet's columnar
+layout fits time series: labels repeat heavily, and columnar compression should be ideal.
 
-There's already good work in this direction:
+Inspiration for this work:
 
 - [PromCon 2025 — Beyond TSDB: Unlocking Prometheus with Parquet for Modern Scale](https://www.youtube.com/watch?v=wDN2w2xN6bA)
 - [Accelerating Thanos at Scale: Faster and Cheaper Queries With Parquet — Giedrius Statkevičius](https://www.youtube.com/watch?v=PySEmqtrvL8)
 
-Let's  reproduce their findings: we will take Giedrius' thanos repo, and observe the results.
+This series reproduces their findings, starting from Giedrius' thanos repo. The
+[Parquet File Format documentation](https://parquet.apache.org/docs/file-format/)
+is a good reference.
 
-The [Parquet File Format documentation](https://parquet.apache.org/docs/file-format/) is a good starting point for reference.
+## Generator
 
-## The generator
+We need a relatively realistic chunk of metrics data. A first
+attempt wrote a perfectly smooth counter: the value goes up by exactly one
+every 30 seconds. The result was too good!  So a second generator
+(`generate/gen_natural.py`) produces 12 hours of natural-looking synthetic
+[OpenMetrics](https://github.com/prometheus/OpenMetrics) data, ending one week ago.
 
-Before we could reason about Parquet, we needed a realistic chunk of metrics data.
-Our first generator wrote a perfectly smooth counter: the value went up by exactly
-one every 30 seconds. That turned out to be a compression best case, so we wrote a
-new generator (`generate/gen_natural.py`) that produces 12 hours of much more
-natural-looking synthetic [OpenMetrics](https://github.com/prometheus/OpenMetrics)
-data, ending one week ago.
-
-It emits a single counter, `api_requests_total`, with 25,000 concurrent time series
-(`env`, `region`, `service`, `pod` labels) scraped every 30 seconds, plus:
+It emits one counter, `api_requests_total`, with 25,000 concurrent series (`env`,
+`region`, `service`, `pod` labels) scraped every 30 seconds, plus:
 
 - random per-series request rates, per-scrape noise, and occasional traffic spikes;
 - occasional counter resets (process restarts);
-- pod churn: a pod gets replaced, its label set disappears, and a new series starts;
-- missed scrapes, creating gaps;
-- per-series scrape-time jitter around the nominal 30-second interval.
+- pod churn: a pod is replaced, its label set disappears, and a new series starts;
+- missed scrapes, which create gaps;
+- per-series scrape jitter around the nominal 30-second interval.
 
-Over the 12-hour window that gives **36,000,000 nominal samples** (35,964,014 after
-missed scrapes) and **28,489 distinct series** thanks to churn.
+Over the 12-hour window that is **36,000,000 nominal samples** (35,964,014 after
+missed scrapes) and **28,489 distinct series** because of churn.
 
-## Size of the OpenMetrics file
+## OpenMetrics file size
 
-The raw text file, `hist.om`, comes out to:
+The raw text file, `hist.om`, is:
 
 | File | Size |
 |------|------|
 | `hist.om` (raw OpenMetrics text) | **3.6 GB** |
 
-That's ~101 bytes per sample. A full day of this single counter would be ~7 GB of
-text, which is a non-starter for long-term retention.
+That is ~101 bytes per sample. A full day of this single counter is ~7 GB of text,
+which is a non-starter for long-term retention.
 
-## After zstd compression
+## Compression: zstd vs native TSDB
 
-Compressing with [zstd](https://facebook.github.io/zstd/):
+Compressing with [zstd](https://facebook.github.io/zstd/) gives:
 
 | File | Size |
 |------|------|
 | `hist.om.zstd` (zstd compressed) | **445 MB** |
 
-That's an **~8× reduction** (3.6 GB → 445 MB). A perfectly smooth counter can
-compress much better — we saw ~86× on the linear version — because random values,
-jittered timestamps, and resets produce far more high-entropy digits for a
-general-purpose compressor to chew on.
-
-## Native Prometheus TSDB
-
-Loading the same OpenMetrics file into Prometheus with
-`promtool tsdb create-blocks-from openmetrics` gives us 6 TSDB blocks (2 hours
+That is an **~8× reduction** (3.6 GB → 445 MB).
+Loading the same file into Prometheus with
+`promtool tsdb create-blocks-from openmetrics` produces 6 TSDB blocks (2 hours
 each) under `generate/data/`:
 
 | Directory | Size |
 |-----------|------|
 | `generate/data/` (6 TSDB blocks) | **322 MB** |
 
-That's **~11× smaller than the raw text** and, interestingly, **~1.4× smaller than
-the zstd blob**. Prometheus's chunk encoding is built for numeric time series, so
-it handles noisy counters and resets better than text + zstd does.
+That is **~11× smaller than the raw text** and **~1.4× smaller than the zstd
+blob**. Prometheus's chunk encoding targets numeric time series, so it handles
+noisy counters and resets better than text + zstd.
 
 ## Parquet via thanos-parquet-gateway
 
-For a real Parquet export (samples and all), we used
+For a real Parquet export (samples and all), we use
 [`thanos-parquet-gateway`](https://github.com/thanos-io/thanos-parquet-gateway),
-the Thanos project's proof-of-concept for a Parquet-based TSDB. Its `convert`
+Its `convert`
 command reads Prometheus TSDB blocks and writes two zstd-compressed Parquet files
-per day: a labels file (one row per series) and a chunks file (the actual sample
-data, sorted by `__name__`).
+per day: a labels file (one row per series) and a chunks file (the sample data,
+sorted by `__name__`).
 
-By default the converter skips the most recent day when it isn't a full 24 hours,
-on the assumption that more blocks may still arrive. Our 12-hour window would have
-been dropped entirely, so we added a `--convert.allow-partial-days` flag to keep it.
+By default the converter skips the most recent day when it is not a full 24 hours.
+That drops the 12-hour window entirely, so we add a `--convert.allow-partial-days` flag to keep it.
 
 The result:
 
@@ -107,15 +97,13 @@ The result:
 |-----------|------|
 | `parquet/` (labels + chunks Parquet) | **301 MB** |
 
-Breaking that down:
-
 | File | Size |
 |------|------|
 | `0/2026-11-27/0.chunks.parquet` | 300.5 MB (99.96%) |
 | `0/2026-11-27/0.labels.parquet` | 121 KB (0.04%) |
 
-The Parquet export is only **~1.07× smaller than the native TSDB** and **~1.5×
-smaller than the zstd blob**. Almost all of it is the chunk data; the labels are
+The Parquet export is slightly **~1.07× smaller than the native TSDB** and **~1.5×
+smaller than the zstd blob**. Almost all of it is chunk data; the labels are
 essentially free.
 
 ## Comparison
@@ -127,37 +115,30 @@ essentially free.
 | Native Prometheus TSDB (`data/`) | 322 MB | ~11× | ~8.9 |
 | Parquet (`parquet/`, thanos-parquet-gateway) | 301 MB | ~12× | ~8.4 |
 
-## What the numbers say
+### Interpretation
 
-- **Be careful with perfectly smooth data.** On our earlier linear-counter run,
-  Parquet came out ~235× smaller than the TSDB. On natural traffic it is only ~7%
-  smaller. The smooth counter compressed to almost nothing because its values,
-  deltas, and timestamps were perfectly predictable; that was a best case, not a
-  realistic expectation.
-- **zstd is a weak baseline for numeric time series.** On natural data the zstd
-  blob (445 MB) is bigger than the native TSDB (322 MB). Text compression cannot
-  exploit the structure of counter values the way Prometheus's chunk encoding can.
-- **The native TSDB is already quite good.** It is ~11× smaller than raw text and
-  ~1.4× smaller than zstd. Any replacement needs a stronger argument than size
-  alone.
-- **Parquet's size win is modest here.** At 301 MB it beats the TSDB by about 7%,
-  and nearly all of that is still chunk data. Better encodings, codecs, or
-  downsampling are where future gains would have to come from.
-- **The case for Parquet may be queryability, not size.** Columnar storage with
-  per-row-group statistics and sorted chunks should allow selective reads from
-  object storage without touching the whole day. That trade-off is what we need to
-  measure next.
+- **Smooth data misleads.** If on the earlier linear-counter run, Parquet was ~235×
+  smaller than the TSDB, on more realistic traffic it is only ~7% smaller. 
+- **The native TSDB is already good.** It is ~11× smaller than raw text and ~1.4×
+  smaller than zstd. Any replacement needs a stronger argument than size alone.
+- **Parquet's size win is modest.** At 301 MB it beats the TSDB by about 7%, and
+  nearly all of that is still chunk data. Bigger gains have to come from better
+  encodings, codecs, or downsampling.
+- **The case for Parquet is queryability, not size.** Columnar storage with
+  per-row-group statistics should help with range queries.
 
 ## Conclusion
 
-On more natural traffic, Parquet is about 7% smaller than the native TSDB, not 235×. That is easy
-to dismiss — until you remember Knuth's point, about speedup, in the
-"premature optimization is the root of all evil" paper: *"In
-established engineering disciplines a 12% improvement, easily obtained, is never
-considered marginal; and I believe the same viewpoint should prevail in software
-engineering."* We are in the same ballpark: a ~7% saving on
-years of metrics is quite relevant. The more interesting question is whether Parquet's
-columnar layout can also buy us cheaper queries.
+On natural traffic Parquet is about 7% smaller than the native TSDB.
+As Knuth's points out in the "premature
+optimization is the root of all evil" paper: *"In established engineering
+disciplines a 12% improvement, easily obtained, is never considered marginal; and
+I believe the same viewpoint should prevail in software engineering."
+
+* We are in
+the same ballpark: a ~7% saving on years of metrics is relevant. The more
+interesting question is whether Parquet's columnar layout also buys cheaper
+queries.
 
 Knuth, D. E. "Structured Programming with go to Statements." *ACM Computing
 Surveys* 6(4), 1974, p. 268.
@@ -165,10 +146,10 @@ Surveys* 6(4), 1974, p. 268.
 
 ## What's next
 
-Now that we have a more realistic dataset, the next step is to look at query
-behaviour: what the gateway can serve, how selective a query can be, what it costs
-to fetch a few series instead of the whole day, and whether that — together with
-object storage — is enough to justify Parquet over the already-efficient TSDB.
+The next step is query behaviour: what the gateway can
+serve, how selective a query is, what it costs to fetch a few series instead of
+the whole day, and whether that — together with object storage — justifies
+Parquet over the already-efficient TSDB.
 
 *The generator and data files live in [`generate/`](./generate/), and the
 OpenMetrics → TSDB block step is documented in [`generate/README`](./generate/README).*
