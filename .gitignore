@@ -6,6 +6,7 @@ hist.om.zstd
 data/
 *.om
 *.om.zstd
+window.env
 
 # Parquet output (chunks + labels are data, not source)
 /parquet/

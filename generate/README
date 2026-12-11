@@ -6,6 +6,9 @@ It's our starting point to test various prometheus / thanos configurations.
 #    pod churn, missed scrapes and scrape jitter.
 python3 gen_natural.py --hours 12 --series 25000 --output hist.om
 
+#    It also writes window.env (START/END/INSTANT unix timestamps) next to the
+#    output. bench/run.sh reads generate/window.env automatically.
+#
 #    For the original smooth-counter baseline, use gen.py instead:
 #    python3 gen.py
 
@@ -15,7 +18,7 @@ zstd -q hist.om -o hist.om.zstd
 # 3. Compile into TSDB blocks using the Prometheus image (podman, no local install needed).
 #    --user 0 makes promtool run as root so the resulting files are owned by your user.
 podman run --rm --user 0 -v "$PWD":/work -w /work --entrypoint promtool \
-  prom/prometheus:latest tsdb create-blocks-from openmetrics hist.om ./data
+  prom/prometheus:v3.16.0 tsdb create-blocks-from openmetrics hist.om ./data
 
 # 4. Delete the large text file to free up ~3.6 GB immediately
 rm hist.om

@@ -15,12 +15,14 @@ uses the local filesystem for now; MinIO/S3 is a later step.
 ## Prerequisites
 
 - `podman`
-- `go` 1.27+ (the benchmark uses `encoding/json/v2`)
+- `go` 1.27+ (the benchmark uses `encoding/json/v2`); older Go releases work
+  with `GOTOOLCHAIN=auto`
 - `curl` (used by `up.sh` readiness checks)
-- the Prometheus image (pulled automatically): `prom/prometheus:latest`
+- the Prometheus image (pulled automatically): `prom/prometheus:v3.16.0`
 - the Thanos image (pulled automatically): `quay.io/thanos/thanos:v0.39.0`
 - `generate/data/` and `parquet/` already generated (see the top-level README)
-- `tools/thanos-parquet-gateway` and `tools/thanos-promql-connector` cloned under `tools/`
+- `tools/thanos-parquet-gateway` at `7f86e0e` (with the partial-days patch) and
+  `tools/thanos-promql-connector` at `ff7bd8b` cloned under `tools/`
   (`up.sh` builds them on first use; it also applies the no-auth connector patch)
 
 ## Start / stop
@@ -48,8 +50,11 @@ Prometheus at `generate/data` itself.
 
 ## Browser / UI
 
-The data window is **2026-11-27 12:00 → 2026-11-28 00:00 UTC**. Set that custom
-range in the UI; otherwise the default “last hour” will be empty.
+The data window is recorded in `generate/window.env` when the data is generated.
+The published run used **2026-11-27 12:00 → 2026-11-28 00:00 UTC**. Set that
+custom range in the UI; otherwise the default “last hour” will be empty.
+`bench/run.sh` reads `generate/window.env` automatically, so the benchmark needs
+no timestamp flags after a fresh generation.
 
 ### Prometheus
 
@@ -125,6 +130,8 @@ With one or more stacks up:
 ```
 
 The script runs `bench.go` and writes JSON results to `bench/.run/results.json`.
+It uses the timestamps in `generate/window.env` by default; explicit
+`-start`/`-end`/`-instant-time` flags override them.
 
 Useful flags:
 
@@ -152,7 +159,8 @@ Queries:
 | `sum-rate` | 12h range | `sum(rate(api_requests_total[5m]))` |
 | `by-service` | 12h range | `sum by (service) (rate(api_requests_total[5m]))` |
 
-The range window is `1795780800 → 1795824000` with `step=30`.
+The range window is read from `generate/window.env`; the published run used
+`1795780800 → 1795824000` with `step=30`.
 
 ## Caveats
 

@@ -24,7 +24,7 @@ QCONN_NAME=bench-thanos-query-connector
 QPQ_NAME=bench-thanos-query-parquet
 
 THANOS_IMAGE="${THANOS_IMAGE:-quay.io/thanos/thanos:v0.39.0}"
-PROM_IMAGE="${PROM_IMAGE:-prom/prometheus:latest}"
+PROM_IMAGE="${PROM_IMAGE:-prom/prometheus:v3.16.0}"
 CONNECTOR_BIN="$ROOT/tools/thanos-promql-connector/thanos-promql-connector"
 CONNECTOR_PATCH="$BENCH/patches/thanos-promql-connector-no-auth.patch"
 
